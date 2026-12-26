@@ -20,8 +20,10 @@
  * menu item format, so the app itself renders the row and handles its keyboard,
  * click and closing:
  *
- *  - ItemContextMenu, opened by a "contextmenu" event on the app's event bus,
- *    which names the item it is for (itemUri). Used by lists, cards and search.
+ *  - ItemContextMenu, opened by a "contextmenu" event on the app's event bus. Used
+ *    by lists, cards, search and shortcuts. Newer app versions name the item in the
+ *    event (itemUri); for older ones it is read from the components of the row the
+ *    menu was opened on.
  *  - OverflowMenu, the three-dot menu of a detail page, rendered from the props of
  *    the DetailHero component, which also holds the item.
  */
@@ -45,6 +47,7 @@
     const LOG_PREFIX = '[Copy Public Link]';
 
     const ITEM_URI = /^([^:/]+):\/\/(track|album|artist|playlist|radio)\/(.+)$/;
+    const DETAIL_ROUTE = /^#\/(track|album|artist|playlist|radio)s\/([^/?]+)\/([^/?]+)/;
     // Known only by an external id, so there is nothing on the server to share.
     const EXTERNAL_PROVIDER = 'external';
 
@@ -151,33 +154,38 @@
      *  so components are looked up from the app's root.
      * ------------------------------------------------------------------ */
 
+    /**
+     * Every component below a vnode, parents before their children.
+     * @returns {Generator<any, void>}
+     */
+    function* componentsIn(/** @type {any} */ vnode) {
+        if (Array.isArray(vnode)) {
+            for (const child of vnode) yield* componentsIn(child);
+        } else if (vnode && typeof vnode === 'object') {
+            if (vnode.component) {
+                yield vnode.component;
+                yield* componentsIn(vnode.component.subTree);
+            }
+            if (vnode.suspense) yield* componentsIn(vnode.suspense.activeBranch);
+            if (Array.isArray(vnode.children)) yield* componentsIn(vnode.children);
+        }
+    }
+
     /** The first component below a vnode that matches, or undefined. */
     function findComponent(/** @type {any} */ vnode, /** @type {(instance: any) => boolean} */ matches) {
-        const pending = [vnode];
-        while (pending.length) {
-            const node = pending.pop();
-            if (!node || typeof node !== 'object') continue;
-            if (Array.isArray(node)) {
-                pending.push(...node);
-                continue;
-            }
-            if (node.component) {
-                if (matches(node.component)) return node.component;
-                pending.push(node.component.subTree);
-            }
-            if (node.suspense) pending.push(node.suspense.activeBranch);
-            if (Array.isArray(node.children)) pending.push(node.children);
+        for (const instance of componentsIn(vnode)) {
+            if (matches(instance)) return instance;
         }
         return undefined;
     }
 
+    const appRoot = () => /** @type {any} */ (document.querySelector('#app'))?._vnode;
     const isNamed = (/** @type {any} */ instance, /** @type {string} */ name) =>
         instance.type.__name === name;
 
     /** The header of the open detail page, or undefined on any other page. */
     function findDetailHero() {
-        const root = /** @type {any} */ (document.querySelector('#app'))?._vnode;
-        return findComponent(root, (instance) => isNamed(instance, 'DetailHero'));
+        return findComponent(appRoot(), (instance) => isNamed(instance, 'DetailHero'));
     }
 
     /* ------------------------------------------------------------------ *
@@ -213,12 +221,54 @@
         return owner && hero.props.item?.uri;
     }
 
+    // What was last pressed: the bus event does not tell where it came from.
+    /** @type {Element | null} */
+    let pressed = null;
+
+    function rememberPressed(/** @type {Event} */ event) {
+        pressed = event.target instanceof Element ? event.target : null;
+    }
+
+    for (const type of ['pointerdown', 'contextmenu', 'click']) {
+        window.addEventListener(type, rememberPressed, true);
+    }
+
+    /** Whether the app handles a right-click on this very element. */
+    function hasContextMenuHandler(/** @type {Element} */ element) {
+        // Vue keeps an element's handlers under a symbol of its own.
+        return Object.getOwnPropertySymbols(element).some((key) =>
+            key.description === '_vei' && /** @type {any} */ (element)[key]?.onContextmenu);
+    }
+
+    /** The row or card an element belongs to: what opens the item's menu on a right-click. */
+    function rowOf(/** @type {Element} */ element) {
+        for (let el = /** @type {Element | null} */ (element); el; el = el.parentElement) {
+            if (hasContextMenuHandler(el)) return el;
+        }
+        // The three-dot button of a sidebar shortcut sits beside the link, not in it.
+        return element.closest('[data-sidebar="menu-item"]');
+    }
+
+    /** @returns {string | undefined} the item of the row or card that was pressed. */
+    function pressedItemUri() {
+        const row = pressed && rowOf(pressed);
+        if (!row) return undefined;
+        // Either the row is a component made for the item, or it holds its artwork.
+        const owner = findComponent(appRoot(), (instance) =>
+            instance.props.item?.media_type && instance.props.item.uri && row.contains(instance.subTree?.el));
+        if (owner) return owner.props.item.uri;
+        // A sidebar shortcut has neither, but links to the item's page.
+        const link = row.matches('a') ? row : row.querySelector('a');
+        const route = DETAIL_ROUTE.exec(link?.getAttribute('href') ?? '');
+        return route ? `${route[2]}://${route[1]}/${decodeURIComponent(route[3])}` : undefined;
+    }
+
     function onMenuEvent(/** @type {MenuEvent} */ event) {
         // An error here would keep the app's own handler from opening the menu.
         try {
             if (hasCopyEntry(event.items)) return;
             if (!event.items.some((item) => ITEM_MENU_LABELS.has(item.label))) return;
-            const ref = parseItemUri(event.itemUri ?? detailItemUri(event.items));
+            const ref = parseItemUri(event.itemUri ?? detailItemUri(event.items) ?? pressedItemUri());
             if (ref) event.items = withCopyEntry(event.items, ref);
         } catch (error) {
             console.error(LOG_PREFIX, 'could not extend the menu', error);
