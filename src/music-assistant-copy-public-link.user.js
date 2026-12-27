@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Music Assistant: Copy Public Link
 // @namespace    https://github.com/Bluscream/userscripts
-// @version      1.0.0
+// @version      1.1.0
 // @description  Adds "Copy Public Link" to the item menus of the Music Assistant web UI (needs the guest player plugin on the server).
 // @author       Bluscream
 // @homepageURL  https://github.com/Bluscream/userscripts
@@ -31,7 +31,7 @@
     'use strict';
 
     /**
-     * @typedef {{ label: string, text?: string, icon?: unknown, action?: () => unknown }} MenuItem
+     * @typedef {{ label: string, text?: string, icon?: unknown, action?: () => unknown, subItems?: MenuItem[] }} MenuItem
      * @typedef {{ items: MenuItem[], itemUri?: string }} MenuEvent
      * @typedef {{ type: string, provider: string, id: string }} ItemRef
      */
@@ -43,6 +43,8 @@
     const RESOLVE_TIMEOUT_MS = 10_000;
     const TOAST_MS = 2500;
     const LABEL = 'Copy Public Link';
+    // The guest player plugin's own entry, in a submenu; it needs an extra page to copy.
+    const PLUGIN_ENTRY = '/copy_public_link';
     const MENU_EVENT = 'contextmenu';
     const LOG_PREFIX = '[Copy Public Link]';
 
@@ -133,8 +135,20 @@
      *  Menu entry
      * ------------------------------------------------------------------ */
 
+    const isPluginEntry = (/** @type {MenuItem} */ item) => item.label.endsWith(PLUGIN_ENTRY);
+
+    /** The items without the plugin's own entry, and without its submenu if that leaves it empty. */
+    function withoutPluginEntry(/** @type {readonly MenuItem[]} */ items) {
+        return items.flatMap((item) => {
+            if (!item.subItems?.some(isPluginEntry)) return [item];
+            const subItems = item.subItems.filter((sub) => !isPluginEntry(sub));
+            return subItems.length ? [{ ...item, subItems }] : [];
+        });
+    }
+
     /** A copy of the menu's items with the entry added; the app may reuse its array. */
-    function withCopyEntry(/** @type {readonly MenuItem[]} */ items, /** @type {ItemRef} */ ref) {
+    function withCopyEntry(/** @type {readonly MenuItem[]} */ appItems, /** @type {ItemRef} */ ref) {
+        const items = withoutPluginEntry(appItems);
         const entry = {
             label: LABEL,
             text: LABEL,
